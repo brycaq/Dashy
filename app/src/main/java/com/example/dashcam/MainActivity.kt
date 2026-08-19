@@ -44,6 +44,9 @@ import java.util.Locale
 
 class MainActivity : ComponentActivity() {
 
+    private var videoCapture: VideoCapture<Recorder>? = null
+    private var activeRecording: Recording? = null
+
     private val permissionsLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { permissions ->
             val cameraGranted = permissions[Manifest.permission.CAMERA] ?: false
@@ -56,7 +59,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
         checkPermissions()
 
         setContent {
@@ -65,7 +67,11 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = Color.Black
                 ) {
-                    DashcamScreen()
+                    DashcamScreen(
+                        onStartRecording = { startRecording() },
+                        onStopRecording = { stopRecording() },
+                        onVideoCaptureReady = { capture -> videoCapture = capture }
+                    )
                 }
             }
         }
@@ -83,11 +89,63 @@ class MainActivity : ComponentActivity() {
             permissionsLauncher.launch(missing.toTypedArray())
         }
     }
+
+    private fun startRecording() {
+        val capture = videoCapture ?: run {
+            Toast.makeText(this, "Camera not ready yet", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val timestamp = SimpleDateFormat("yyyy-MM-dd-HH-mm-ss-SSS", Locale.US).format(System.currentTimeMillis())
+        val contentValues = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, "DASHCAM_$timestamp")
+            put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/Dashcam")
+            }
+        }
+
+        val mediaStoreOutputOptions = MediaStoreOutputOptions.Builder(
+            contentResolver,
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        ).setContentValues(contentValues).build()
+
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            activeRecording = capture.output
+                .prepareRecording(this, mediaStoreOutputOptions)
+                .withAudioEnabled()
+                .start(ContextCompat.getMainExecutor(this)) { event ->
+                    when (event) {
+                        is VideoRecordEvent.Start -> {
+                            Toast.makeText(this, "Recording Started", Toast.LENGTH_SHORT).show()
+                        }
+                        is VideoRecordEvent.Finalize -> {
+                            if (!event.hasError()) {
+                                Toast.makeText(this, "Saved to Movies/Dashcam!", Toast.LENGTH_LONG).show()
+                            } else {
+                                activeRecording?.close()
+                                activeRecording = null
+                                Toast.makeText(this, "Error: ${event.error}", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                }
+        }
+    }
+
+    private fun stopRecording() {
+        activeRecording?.stop()
+        activeRecording = null
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun DashcamScreen() {
+fun DashcamScreen(
+    onStartRecording: () -> Unit,
+    onStopRecording: () -> Unit,
+    onVideoCaptureReady: (VideoCapture<Recorder>) -> Unit
+) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -97,62 +155,70 @@ fun DashcamScreen() {
     var isPaused by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
 
-    // Dashcam Settings State
+    // Settings State
     var selectedResolution by remember { mutableStateOf("1080P P30") }
     var evSetting by remember { mutableStateOf("0.0") }
     var selectedCodec by remember { mutableStateOf("H.265 / HEVC") }
     var storageQuotaGb by remember { mutableStateOf("20 GB") }
     var saveFolder by remember { mutableStateOf("Internal Storage / Movies / Dashcam") }
 
-    // Timer and Clock State
+    // Timers
     var secondsElapsed by remember { mutableIntStateOf(0) }
     var currentDateStr by remember { mutableStateOf("") }
     var currentTimeStr by remember { mutableStateOf("") }
 
-    // Persistent PreviewViews for Dual Camera Streams
-    val rearPreviewView = remember { PreviewView(context) }
-    val frontPreviewView = remember { PreviewView(context) }
+    val mainPreviewView = remember { PreviewView(context) }
+    val pipPreviewView = remember { PreviewView(context) }
 
-    // Initialize Cameras
-    LaunchedEffect(Unit) {
+    // Bind Camera lifecycle dynamically when swapping or starting
+    LaunchedEffect(isSwapped) {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
         cameraProviderFuture.addListener({
             val cameraProvider = cameraProviderFuture.get()
 
-            val rearPreview = Preview.Builder().build().also {
-                it.setSurfaceProvider(rearPreviewView.surfaceProvider)
+            val primarySelector = if (!isSwapped) CameraSelector.DEFAULT_BACK_CAMERA else CameraSelector.DEFAULT_FRONT_CAMERA
+            val secondarySelector = if (!isSwapped) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
+
+            val mainPreview = Preview.Builder().build().also {
+                it.setSurfaceProvider(mainPreviewView.surfaceProvider)
             }
-            val frontPreview = Preview.Builder().build().also {
-                it.setSurfaceProvider(frontPreviewView.surfaceProvider)
+            val pipPreview = Preview.Builder().build().also {
+                it.setSurfaceProvider(pipPreviewView.surfaceProvider)
             }
+
+            val recorder = Recorder.Builder().build()
+            val videoCapture = VideoCapture.withOutput(recorder)
+            onVideoCaptureReady(videoCapture)
 
             try {
                 cameraProvider.unbindAll()
 
-                // Bind Rear Camera (Road View)
+                // Bind Primary Active Lens + Video Recording
                 cameraProvider.bindToLifecycle(
                     lifecycleOwner,
-                    CameraSelector.DEFAULT_BACK_CAMERA,
-                    rearPreview
+                    primarySelector,
+                    mainPreview,
+                    videoCapture
                 )
 
-                // Bind Front Camera (Driver View) if concurrent/dual stream is supported by device hardware
+                // Safe fallback bind for PiP secondary stream
                 try {
                     cameraProvider.bindToLifecycle(
                         lifecycleOwner,
-                        CameraSelector.DEFAULT_FRONT_CAMERA,
-                        frontPreview
+                        secondarySelector,
+                        pipPreview
                     )
                 } catch (e: Exception) {
-                    // Fallback for devices without hardware multi-camera pipeline
+                    // Handled gracefully on hardware without concurrent camera support
                 }
+
             } catch (e: Exception) {
                 e.printStackTrace()
             }
         }, ContextCompat.getMainExecutor(context))
     }
 
-    // Live Clock Updates (YYYY/MM/DD HH:MM:SS)
+    // Live Clock
     LaunchedEffect(Unit) {
         while (true) {
             val now = Date()
@@ -162,7 +228,7 @@ fun DashcamScreen() {
         }
     }
 
-    // Recording Timer Logic
+    // Recording Counter
     LaunchedEffect(isRecording, isPaused) {
         if (isRecording && !isPaused) {
             while (isRecording && !isPaused) {
@@ -185,14 +251,11 @@ fun DashcamScreen() {
 
         // 1. PRIMARY VIEW (Fullscreen Base Layer)
         AndroidView(
-            factory = { if (isSwapped) frontPreviewView else rearPreviewView },
-            modifier = Modifier.fillMaxSize(),
-            update = {}
+            factory = { mainPreviewView },
+            modifier = Modifier.fillMaxSize()
         )
 
-        // 2. DASHCAM HUD OVERLAYS (Matching Image Layout)
-
-        // Top-Right Resolution Badge
+        // 2. DASHCAM HUD OVERLAYS
         Text(
             text = selectedResolution,
             color = Color.White.copy(alpha = 0.85f),
@@ -203,7 +266,6 @@ fun DashcamScreen() {
                 .padding(top = 16.dp, end = 20.dp)
         )
 
-        // Left-Side Telemetry (EV Indicator & Audio Status)
         Column(
             modifier = Modifier
                 .align(Alignment.CenterStart)
@@ -212,22 +274,20 @@ fun DashcamScreen() {
             Text(text = "EV", color = Color.White.copy(alpha = 0.7f), fontSize = 12.sp)
             Text(text = evSetting, color = Color.White, fontSize = 16.sp)
             Spacer(modifier = Modifier.height(16.dp))
-            Text(text = "🎤", fontSize = 20.sp) // Audio recording indicator
+            Text(text = "🎤", fontSize = 20.sp)
         }
 
-        // Right-Side Status Icons (GPS & Storage)
         Column(
             modifier = Modifier
                 .align(Alignment.CenterEnd)
                 .padding(end = 20.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Text(text = "📡", fontSize = 22.sp) // GPS / Satellite icon
+            Text(text = "📡", fontSize = 22.sp)
             Spacer(modifier = Modifier.height(16.dp))
-            Text(text = "💾", fontSize = 22.sp) // SD Card / Storage icon
+            Text(text = "💾", fontSize = 22.sp)
         }
 
-        // Bottom-Center Timestamp Display
         Row(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -241,7 +301,7 @@ fun DashcamScreen() {
             )
         }
 
-        // 3. SECONDARY VIEW (Picture-in-Picture Overlay - Upper Left)
+        // 3. PIP OVERLAY (Upper Left Box)
         Box(
             modifier = Modifier
                 .statusBarsPadding()
@@ -251,15 +311,13 @@ fun DashcamScreen() {
                 .clip(RoundedCornerShape(6.dp))
                 .border(2.dp, Color.White.copy(alpha = 0.8f), RoundedCornerShape(6.dp))
                 .background(Color.DarkGray)
-                .clickable { isSwapped = !isSwapped } // Tap PiP box to swap views
+                .clickable { isSwapped = !isSwapped }
         ) {
             AndroidView(
-                factory = { if (isSwapped) rearPreviewView else frontPreviewView },
-                modifier = Modifier.fillMaxSize(),
-                update = {}
+                factory = { pipPreviewView },
+                modifier = Modifier.fillMaxSize()
             )
 
-            // Inner PiP HUD: Camera Icon, Recording Red Dot & Timer
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -268,7 +326,6 @@ fun DashcamScreen() {
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(text = "📹", fontSize = 14.sp)
-
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (isRecording) {
                         Box(
@@ -288,7 +345,7 @@ fun DashcamScreen() {
             }
         }
 
-        // 4. TOP ACTION BAR (Header & Settings Button)
+        // 4. TOP ACTION BAR
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -306,7 +363,7 @@ fun DashcamScreen() {
             }
         }
 
-        // 5. BOTTOM CONTROL BAR (Swap, Start/Stop, Pause)
+        // 5. BOTTOM CONTROL BAR
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
@@ -323,7 +380,6 @@ fun DashcamScreen() {
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Swap Camera Button
                 OutlinedButton(
                     onClick = { isSwapped = !isSwapped },
                     shape = RoundedCornerShape(20.dp)
@@ -331,16 +387,15 @@ fun DashcamScreen() {
                     Text("🔄 Swap View", color = Color.White)
                 }
 
-                // Start / Stop Recording Button
                 Button(
                     onClick = {
                         if (isRecording) {
+                            onStopRecording()
                             isRecording = false
                             isPaused = false
-                            Toast.makeText(context, "Recording stopped & saved", Toast.LENGTH_SHORT).show()
                         } else {
+                            onStartRecording()
                             isRecording = true
-                            Toast.makeText(context, "Dashcam recording started", Toast.LENGTH_SHORT).show()
                         }
                     },
                     colors = ButtonDefaults.buttonColors(
@@ -351,7 +406,6 @@ fun DashcamScreen() {
                     Text(if (isRecording) "■ STOP" else "● REC")
                 }
 
-                // Pause / Resume Button
                 if (isRecording) {
                     OutlinedButton(
                         onClick = { isPaused = !isPaused },
@@ -363,7 +417,7 @@ fun DashcamScreen() {
             }
         }
 
-        // 6. SETTINGS MODAL DIALOG
+        // 6. SETTINGS DIALOG
         if (showSettings) {
             AlertDialog(
                 onDismissRequest = { showSettings = false },
@@ -411,7 +465,7 @@ fun DashcamScreen() {
                         Text("Storage & Save Folder", style = MaterialTheme.typography.titleMedium)
                         Spacer(modifier = Modifier.height(8.dp))
 
-                        Text("Storage Limit Quota: $storageQuotaGb")
+                        Text("Storage Quota: $storageQuotaGb")
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             FilterChip(
                                 selected = storageQuotaGb == "10 GB",
